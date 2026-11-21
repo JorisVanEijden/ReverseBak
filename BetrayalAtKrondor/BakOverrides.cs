@@ -531,6 +531,33 @@ public class BakOverrides : CSharpOverrideHelper {
         DefineTrapTriggerSpike();
         DefineTownTriggerSpike();
         DefineAttackLog();
+        DefineCompletionAs();
+    }
+
+    /// <summary>
+    /// Opt-in: <c>BAK_COMPLETION_AS=N</c> runs encounter N's completion hook after any won fight,
+    /// so a hook only one far-away encounter owns (74's parting line, DDX 1900017) can be seen from
+    /// the t946 fight (TASK-1096 row 2).
+    /// </summary>
+    /// <remarks>
+    /// Rewrites the encounter number at the RESIDENT thunk <c>j_runEncounterCompletionScript</c>
+    /// (IDA 0x382df, stub128); the hook itself is in ovr128 and moves. Its only caller,
+    /// combTrigger_phase2 @0x743e2, pushes the number as one word, so at the thunk SS:SP holds the
+    /// far return and then that word. The fight, the fought flags and the outcome line stay the
+    /// real encounter's.
+    /// </remarks>
+    private void DefineCompletionAs() {
+        if (!ushort.TryParse(Environment.GetEnvironmentVariable("BAK_COMPLETION_AS"), out ushort encounter)) {
+            return;
+        }
+        DoOnTopOfInstructionIda(0x382D, 0x000F, () => {
+            uint arg = MemoryUtils.ToPhysicalAddress(State.SS, (ushort)(State.SP + 4));
+            // The old value read here logged 74 for t946's encounter 2 (TASK-1096); the write is
+            // what is proven (flags 7401.. set only with it), so only the new value is logged.
+            Memory.UInt16[arg] = encounter;
+            _loggerService.LogInformation("Completion hook: running as encounter {Now}", encounter);
+        });
+        _loggerService.LogInformation("Completion hook: armed, runs as encounter {Encounter}", encounter);
     }
 
     /// <summary>
