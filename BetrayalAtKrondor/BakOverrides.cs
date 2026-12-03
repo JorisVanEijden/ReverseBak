@@ -531,7 +531,47 @@ public class BakOverrides : CSharpOverrideHelper {
         DefineTrapTriggerSpike();
         DefineTownTriggerSpike();
         DefineAttackLog();
+        DefineHitTintLog();
         DefineCompletionAs();
+    }
+
+    /// <summary>
+    /// Opt-in: <c>BAK_HITTINT_LOG=file</c> (TASK-1173) logs every arena redraw with the IRQ-0 tick count
+    /// and each combatant's CAF_KNOCKBACK (inner+8 &amp; 0x40) and knockbackTimer (inner+13), so the
+    /// original's hit-tint length can be read in game timer ticks.
+    /// </summary>
+    /// <remarks>
+    /// Hooks the resident ISR <c>int8timerInterrupt</c> (seg018:0x15A1, 0x198F0) to count ticks and
+    /// RenderWorldView (= world_render_with_overlay, seg021:0x09E1 = 0x220F1, the call to the tick) to
+    /// log the state as drawn, before the countdown. A line is written only while some flag is set or
+    /// on the render right after it cleared.
+    /// </remarks>
+    private void DefineHitTintLog() {
+        string? path = Environment.GetEnvironmentVariable("BAK_HITTINT_LOG");
+        if (IsNullOrEmpty(path)) {
+            return;
+        }
+        long ticks = 0;
+        bool wasSet = false;
+        DoOnTopOfInstructionIda(0x1834, 0x15B0, () => ticks++);
+        DoOnTopOfInstructionIda(Seg021, 0x09E1, () => {
+            ushort ds = State.DS;
+            ushort party = Memory.UInt16[ds, 0x50DE], npcs = Memory.UInt16[ds, 0x51D8];
+            bool any = false;
+            string Pool(ushort b, int n) => Join(" ", Enumerable.Range(0, n).Select(i => {
+                ushort inner = Memory.UInt16[ds, (ushort)(b + i * 95 + 93)];
+                byte f = Memory.UInt8[ds, (ushort)(inner + 8)], t = Memory.UInt8[ds, (ushort)(inner + 13)];
+                if ((f & 0x40) != 0) { any = true; return $"{t}*"; }
+                return "-";
+            }));
+            uint fr = MemoryUtils.ToPhysicalAddress(State.SS, (ushort)(State.BP + 2));
+            string line = $"{ticks} bios={Memory.UInt32[0x46C]} from={Memory.UInt16[fr + 2]:X4}:{Memory.UInt16[fr]:X4} P {Pool(party, 3)} | N {Pool(npcs, 4)}";
+            if (any || wasSet) {
+                File.AppendAllText(path, line + "\n");
+            }
+            wasSet = any;
+        });
+        _loggerService.LogInformation("Hit-tint log: armed -> {Path}", path);
     }
 
     /// <summary>
