@@ -533,6 +533,35 @@ public class BakOverrides : CSharpOverrideHelper {
         DefineAttackLog();
         DefineHitTintLog();
         DefineCompletionAs();
+        DefineSequenceLog();
+    }
+
+    /// <summary>
+    /// Opt-in: <c>BAK_SEQ_LOG=file</c> (TASK-1175) logs, with the BIOS tick (0x46C, 18.2 Hz), every
+    /// song request, dialog_Show, fadeIn/fadeOut, go_to_chapter and anim_startChannel, so the
+    /// order of a chapter change (title-card music, goal text vs the map fade) can be read.
+    /// </summary>
+    /// <remarks>
+    /// All entry points are resident: audio_song_sub_1505A (seg009:0x17A, far, arg word at SP+4),
+    /// j_dialog_Show (stub143:0x20, arg dword at SP+4), fadeIn/fadeOut (seg031:0x12F/0x17C),
+    /// go_to_chapter (stub130:0x2A, arg word at SP+4), j_anim_startChannel (stub151:0x48). The
+    /// stub hooks can log one call twice (the overlay thunk re-runs its entry after loading).
+    /// </remarks>
+    private void DefineSequenceLog() {
+        string? path = Environment.GetEnvironmentVariable("BAK_SEQ_LOG");
+        if (IsNullOrEmpty(path)) {
+            return;
+        }
+        ushort Arg(int at) => Memory.UInt16[MemoryUtils.ToPhysicalAddress(State.SS, (ushort)(State.SP + at))];
+        void Log(string what) => File.AppendAllText(path,
+            $"{DateTime.Now:HH:mm:ss.fff} bios={Memory.UInt32[0x46C]} {what}\n");
+        DoOnTopOfInstructionIda(0x14EE, 0x017A, () => Log($"song {(short)Arg(4)}"));
+        DoOnTopOfInstructionIda(0x387F, 0x0020, () => Log($"dialog_Show {Arg(4) | (Arg(6) << 16)} wait={Arg(8)}"));
+        DoOnTopOfInstructionIda(0x2CBC, 0x012F, () => Log("fadeIn"));
+        DoOnTopOfInstructionIda(0x2CBC, 0x017C, () => Log("fadeOut"));
+        DoOnTopOfInstructionIda(0x3836, 0x002A, () => Log($"go_to_chapter {Arg(4)}"));
+        DoOnTopOfInstructionIda(0x38A2, 0x0048, () => Log($"anim_startChannel {Arg(4)} {Arg(6)}"));
+        _loggerService.LogInformation("Sequence log: armed -> {Path}", path);
     }
 
     /// <summary>
