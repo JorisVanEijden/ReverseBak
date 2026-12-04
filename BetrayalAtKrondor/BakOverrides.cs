@@ -527,7 +527,6 @@ public class BakOverrides : CSharpOverrideHelper {
         // DefineFunctionIda(0x3849, 0x0020, LoadConfig, true, nameof(LoadConfig));
         DefineChapterSpike();
         DefineTrapSpike();
-        DefineCombatSpike();
         DefineTrapTriggerSpike();
         DefineTownTriggerSpike();
         DefineAttackLog();
@@ -583,7 +582,7 @@ public class BakOverrides : CSharpOverrideHelper {
         long ticks = 0;
         bool wasSet = false;
         DoOnTopOfInstructionIda(0x1834, 0x15B0, () => ticks++);
-        DoOnTopOfInstructionIda(Seg021, 0x09E1, () => {
+        DoOnTopOfInstructionIda(Seg021, WorldRenderWithOverlay, () => {
             ushort ds = State.DS;
             ushort party = Memory.UInt16[ds, 0x50DE], npcs = Memory.UInt16[ds, 0x51D8];
             bool any = false;
@@ -699,6 +698,9 @@ public class BakOverrides : CSharpOverrideHelper {
     /// <summary>IDA's seg021 (base 0x21710), resident, holding the world/arena render entry.</summary>
     private const ushort Seg021 = 0x2171;
 
+    /// <summary>world_render_with_overlay in <see cref="Seg021" /> (0x220F1): runs on every arena frame.</summary>
+    private const ushort WorldRenderWithOverlay = 0x09E1;
+
     /// <summary><c>encounterNumber_dseg_50F4</c>, the number every trap load reads.</summary>
     private const uint IdaEncounterNumber = 0x3EEC4;
 
@@ -736,7 +738,7 @@ public class BakOverrides : CSharpOverrideHelper {
     /// <see cref="DoOnTopOfInstructionIda" /> is usable here: it applies the relocation delta
     /// unconditionally and would compute nonsense for an overlay. <c>renderCombatGridScene</c> lives
     /// in ovr167 and must NOT be hooked this way — hence capturing from the resident
-    /// <c>RenderWorldView</c> instead.</para>
+    /// <c>world_render_with_overlay</c> (<see cref="WorldRenderWithOverlay" />) instead.</para>
     /// </remarks>
     private void DefineTrapSpike() {
         if (!int.TryParse(Environment.GetEnvironmentVariable("BAK_TRAP_ENCOUNTER"), out int encounter)
@@ -768,11 +770,12 @@ public class BakOverrides : CSharpOverrideHelper {
         }
         Directory.CreateDirectory(_trapFrameDir);
 
-        // RenderWorldView is the arena's own per-frame entry and is RESIDENT, so it is reachable
-        // through the Ida helper where renderCombatGridScene (ovr167) is not. Gated on the loader
-        // having fired, so the frames are of the forced encounter rather than of the world the
-        // party was standing in beforehand.
-        DoOnTopOfInstructionIda(Seg021, 0x0959, () => {
+        // world_render_with_overlay (seg021:0x09E1), the arena's per-frame render entry: RESIDENT, so
+        // reachable through the Ida helper where renderCombatGridScene (ovr167) is not, and proven
+        // live by BAK_HITTINT_LOG. This was seg021:0x0959 (RenderWorldView), which nothing calls, so no
+        // frame was ever written. Gated on the loader having fired, so the frames are of the forced
+        // encounter rather than of the world the party was standing in beforehand.
+        DoOnTopOfInstructionIda(Seg021, WorldRenderWithOverlay, () => {
             if (!_trapSpikeFired || _trapFramesTaken >= _trapFramesWanted) {
                 return;
             }
@@ -784,104 +787,13 @@ public class BakOverrides : CSharpOverrideHelper {
     }
 
     /// <summary>
-    /// Opt-in harness that CALLS the combat entry directly: set <c>BAK_COMBAT_ENCOUNTER=N</c> and
-    /// the next world frame enters encounter N, with no trap trigger and no walking.
-    /// </summary>
-    /// <remarks>
-    /// <b>Why this exists.</b> Reaching a trap the honest way means walking the party onto a
-    /// trigger, and that turned into a pathfinding problem: the party wedges on impassable terrain
-    /// 4,000 units from the only usable save, and teleporting past it desyncs the walkability list
-    /// so nothing moves at all (TASK-323). But the trigger is only a DELIVERY MECHANISM — what has
-    /// to happen is the combat entry running. So call it.
-    ///
-    /// <para>The signature is taken from the one real call site, <c>trapTrigger_phase2</c> @0x748fd:
-    /// <code>
-    ///   push [bp+var_6]                          ; flag
-    ///   lea ax,[bp+var_4]; push ax               ; near ptr to an out-word
-    ///   push [bp+trap_entry.encounterNumber]     ; encounter (word)
-    ///   call j_runCombatEncounter                ; @0x3909f, RESIDENT thunk
-    ///   add sp, 6
-    /// </code>
-    /// Three words, C order, caller cleans up. The out-pointer is a NEAR pointer taken from the
-    /// caller's own stack frame, which is only sound because this program runs with
-    /// <b>DS == SS</b> — confirmed live at a MoveParty breakpoint (both 0x2B5A). That is why the
-    /// scratch word below can live on the stack.</para>
-    ///
-    /// <para><b>This deliberately does not restore SP afterwards.</b> The forged frame abandons the
-    /// world loop, so the game is not expected to survive returning from the fight. That is
-    /// acceptable for a capture harness whose whole job is to get the arena on screen, and it is
-    /// why this is opt-in rather than always armed. Do not reuse it for anything that has to keep
-    /// playing afterwards.</para>
-    ///
-    /// <para><b>STATUS: the call FIRES but the game does not survive it, so this does not yet
-    /// produce a capture.</b> The log shows "Combat spike: calling runCombatEncounter(347)" and
-    /// then, within 40 ms, "CALL STACK DEPTH EXCEEDED 1000" followed by a storm of "Returning but
-    /// no call was done". So the entry mechanics are right — the thunk is reached — but
-    /// <c>runCombatEncounter</c> evidently needs context that only its real caller sets up.
-    /// <c>trapTrigger_phase2</c> builds a 0x199-byte <c>def_trap</c> on its own stack, sets
-    /// <c>creatureType</c> from the first enemy slot, may show a dialog, and relocates the party,
-    /// all before it calls this — none of which exists in the forged frame.</para>
-    ///
-    /// <para><b>The better target is therefore <c>j_trapTrigger_phase2</c> @0x39a75</b> (also
-    /// resident), which does that setup itself. It takes <c>(def_file_struct near*, bool near*)</c>,
-    /// so it needs a filled-in <c>def_file_struct</c> — <c>defFileStructs</c> @0x3f0e6 is a
-    /// resident array of 19-byte entries and is the obvious place to borrow or build one. That
-    /// needs the field offsets pinned down first; do that before the next attempt rather than
-    /// guessing.</para>
-    /// </remarks>
-    private void DefineCombatSpike() {
-        if (!int.TryParse(Environment.GetEnvironmentVariable("BAK_COMBAT_ENCOUNTER"),
-                out int encounter) || encounter <= 0) {
-            return;
-        }
-
-        _loggerService.LogInformation("Combat spike: armed (encounter {Encounter})", encounter);
-
-        // *** NOT RenderWorldView. *** Seg021:0x0959 (RenderWorldView @0x22069) is never called —
-        // an MCP breakpoint on it does not trip while the travel view is plainly rendering, so the
-        // world is drawn by some other path. The trap spike's frame capture hangs off that same
-        // address and has therefore never run either. menu_resolveHoverAndClick @0x2c97f IS
-        // resident and IS called every frame of the travel loop (breakpoint trips within 3s).
-        var entered = false;
-        DoOnTopOfInstructionIda(0x2C97, 0x000F, () => {
-            if (entered) {
-                return;
-            }
-            entered = true;
-
-            // Scratch word for the out-parameter, carved off the top of the stack. Safe as a near
-            // pointer only because DS == SS here.
-            State.SP -= 2;
-            ushort outPtr = State.SP;
-
-            // C order: pushed right to left, so the encounter number ends up as the FIRST argument.
-            Stack.Push16(0);                    // flag  (var_6 at the real call site)
-            Stack.Push16(outPtr);               // out word
-            Stack.Push16((ushort)encounter);    // encounter number
-
-            // Far return address, so the thunk's RETF lands back on this instruction.
-            Stack.Push16(State.CS);
-            Stack.Push16(State.IP);
-
-            // j_runCombatEncounter is IDA 0x3909F; any (para, offset) pair that resolves to it
-            // works, because RuntimeSegment applies one uniform relocation delta to the resident
-            // segments. 0x3909:000F is the tidiest split.
-            State.CS = RuntimeSegment(0x3909);
-            State.IP = 0x000F;
-
-            _loggerService.LogInformation(
-                "Combat spike: calling runCombatEncounter({Encounter}) directly", encounter);
-        });
-    }
-
-    /// <summary>
     /// Opt-in harness that fires a TRAP TRIGGER directly: set <c>BAK_TRAP_TRIGGER=entryNumber</c>
     /// and the next world frame runs <c>trapTrigger_phase2</c> for that DEF_TRAP entry.
     /// </summary>
     /// <remarks>
-    /// <b>This is the refinement of <see cref="DefineCombatSpike" />, which does not work.</b>
-    /// Calling <c>runCombatEncounter</c> straight blew the emulator's call stack, because its real
-    /// caller does a great deal of setup first. <c>trapTrigger_phase2</c> IS that caller, so
+    /// <b>Why not call <c>runCombatEncounter</c> itself.</b> That was tried (BAK_COMBAT_ENCOUNTER,
+    /// removed 2026-12-04) and blew the emulator's call stack within 40 ms, because its real caller
+    /// does a great deal of setup first. <c>trapTrigger_phase2</c> IS that caller, so
     /// calling it instead gets the setup for free: it reads the DEF_TRAP entry, sets
     /// <c>creatureType</c>, runs the stealth roll, shows the dialog and relocates the party before
     /// entering combat.
@@ -912,61 +824,16 @@ public class BakOverrides : CSharpOverrideHelper {
 
         _loggerService.LogInformation("Trap-trigger spike: armed (DEF_TRAP entry {Entry})", entryNumber);
 
-        // *** THE FORGED CALL MUST PUT SP BACK. *** The callee returns with the caller's cleanup
-        // still owed (6 bytes of arguments) plus the 2-byte scratch, so SP comes back 8 bytes low
-        // — and the return lands mid-function in code the game entered by a NEAR call, so the
-        // mismatch corrupts the frame. It survived for one DEF_TRAP entry and killed the emulator
-        // on another, i.e. it was working by luck. The far return is aimed at this same hook, so
-        // the next time it fires is exactly the moment to restore SP.
-        var entered = false;
-        var returning = false;
-        ushort savedSp = 0;
-        DoOnTopOfInstructionIda(0x2C97, 0x000F, () => {
-            if (returning) {
-                State.SP = savedSp;
-                returning = false;
-                _loggerService.LogInformation("Trap-trigger spike: returned, SP restored to {Sp:X4}", savedSp);
-                return;
-            }
-            if (entered) {
-                return;
-            }
-            entered = true;
-            savedSp = State.SP;
-
-            uint structLinear = IdaLinear(IdaDefFileStructs);
-            var nearStruct = (ushort)(structLinear - ((uint)State.DS << 4));
-
-            // Build a Trap def_file_struct in the game's own array slot 0.
-            UInt16[structLinear + 0x00] = 7;                       // type = Trap
-            Memory.UInt8[structLinear + 0x02] = 0;                 // start_x
-            Memory.UInt8[structLinear + 0x03] = 39;                // end_y
-            Memory.UInt8[structLinear + 0x04] = 39;                // end_x
-            Memory.UInt8[structLinear + 0x05] = 0;                 // start_y
-            Memory.UInt32[structLinear + 0x06] = (uint)entryNumber;// entryNumber
-            Memory.UInt8[structLinear + 0x0A] = 0;                 // fireOnce
-            UInt16[structLinear + 0x0B] = 0;                       // requiredKey
-            UInt16[structLinear + 0x0D] = 0;                       // forbiddenKey
-            UInt16[structLinear + 0x0F] = 0;                       // setOnFireKey
-            UInt16[structLinear + 0x11] = 0;                       // repeatable
-
+        CallFromWorldFrameOnce("Trap-trigger spike", 0x39A7, 0x0005, () => { // j_trapTrigger_phase2 @0x39A75
+            ushort hotspot = ForgeZoneHotspot(7, (uint)entryNumber); // wKind 7 = Trap
             // Scratch bool for the out-parameter, on the stack. Sound as a near pointer only
             // because DS == SS in this program (both 0x2B5A, confirmed at a breakpoint).
             State.SP -= 2;
             ushort outPtr = State.SP;
-
-            Stack.Push16(outPtr);      // arg2 pushed first
-            Stack.Push16(nearStruct);  // arg1
-            Stack.Push16(State.CS);    // far return
-            Stack.Push16(State.IP);
-
-            returning = true;
-            State.CS = RuntimeSegment(0x39A7);   // j_trapTrigger_phase2 @0x39A75
-            State.IP = 0x0005;
-
+            Stack.Push16(outPtr);   // arg2 pushed first
+            Stack.Push16(hotspot);  // arg1
             _loggerService.LogInformation(
-                "Trap-trigger spike: calling trapTrigger_phase2(entry {Entry}) at DS:{Ptr:X4}",
-                entryNumber, nearStruct);
+                "Trap-trigger spike: calling trapTrigger_phase2(entry {Entry}) at DS:{Ptr:X4}", entryNumber, hotspot);
         });
     }
 
@@ -1006,30 +873,76 @@ public class BakOverrides : CSharpOverrideHelper {
 
         _loggerService.LogInformation("Town-trigger spike: armed (DEF_TOWN entry {Entry})", entryNumber);
 
-        // SP is restored on the way back for the reason the trap spike documents: the callee
-        // returns with the caller's argument cleanup still owed, and the return lands mid-function
-        // in code the game entered by a NEAR call.
+        CallFromWorldFrameOnce("Town-trigger spike", 0x39A6, 0x000B, () => { // j_townTrigger_phase2 @0x39A6B
+            // wKind 6 = Town. wEvent_key_post stays ZERO, deliberately: enter_town writes that key on
+            // the way out (gstate_event_write(evt->wEvent_key_post, 1)), so a forged non-zero value
+            // would set a story flag the player never earned and leave the save quietly wrong.
+            ushort hotspot = ForgeZoneHotspot(6, (uint)entryNumber);
+            Stack.Push16(hotspot);  // the only argument
+            _loggerService.LogInformation(
+                "Town-trigger spike: calling townTrigger_phase2(entry {Entry}) at DS:{Ptr:X4}", entryNumber, hotspot);
+        });
+    }
+
+    /// <summary>
+    /// Builds a 19-byte <c>ZoneHotspot</c> (<c>def_file_struct</c>) in slot 0 of the game's own
+    /// <c>defFileStructs</c> array and returns its near offset, so every pointer convention the
+    /// callee assumes still holds. Everything but the kind and the record number is zero, and the
+    /// bbox spans the whole tile so nothing downstream decides the party is outside it.
+    /// </summary>
+    /// <remarks>
+    /// The near offset is derived at runtime from <c>IdaLinear</c> minus <c>DS &lt;&lt; 4</c> rather
+    /// than hand-computed: hand-computing IDA-to-runtime addresses has cost this project two
+    /// sessions before. The bbox order is <c>TileBBox</c>'s own: minX, maxY, maxX, minY.
+    /// </remarks>
+    private ushort ForgeZoneHotspot(ushort kind, uint defRecord) {
+        uint at = IdaLinear(IdaDefFileStructs);
+        UInt16[at + 0x00] = kind;               // wKind
+        Memory.UInt8[at + 0x02] = 0;            // bbox.minX
+        Memory.UInt8[at + 0x03] = 39;           // bbox.maxY
+        Memory.UInt8[at + 0x04] = 39;           // bbox.maxX
+        Memory.UInt8[at + 0x05] = 0;            // bbox.minY
+        Memory.UInt32[at + 0x06] = defRecord;   // dwDef_record_offset (the DEF entry number)
+        Memory.UInt8[at + 0x0A] = 0;            // bInhibitChapter
+        UInt16[at + 0x0B] = 0;                  // wEvent_flag_pre1 (requiredKey)
+        UInt16[at + 0x0D] = 0;                  // wEvent_flag_pre2 (forbiddenKey)
+        UInt16[at + 0x0F] = 0;                  // wEvent_key_post (setOnFireKey)
+        UInt16[at + 0x11] = 0;                  // wRepeat
+        return (ushort)(at - ((uint)State.DS << 4));
+    }
+
+    /// <summary>
+    /// On the first travel-loop frame, makes ONE far call to a resident thunk, then puts SP back
+    /// when that call really returns. <paramref name="pushArguments" /> pushes the callee's
+    /// arguments, last first (C order), and may reserve stack scratch before them.
+    /// </summary>
+    /// <remarks>
+    /// The hook is <c>menu_resolveHoverAndClick</c> @0x2c97f: resident, and called on every frame of
+    /// the travel loop (an MCP breakpoint trips within 3 s; RenderWorldView never does). The far
+    /// return is aimed back at this same instruction.
+    /// <para><b>The forged call must put SP back.</b> The callee returns with the caller's argument
+    /// cleanup still owed, into code the game entered by a NEAR call, so leaving SP low corrupts
+    /// the frame. It survived for one DEF_TRAP entry and killed the emulator on another.</para>
+    /// <para><b>Only at the REAL return.</b> A callee can run its own loop through this same
+    /// instruction: <c>townscene_main_loop</c> reached it 2.5 s into the scene, and restoring SP
+    /// there tore the stack up (the CPU ended at 0000:0033 on a LOCK-prefixed RCL, #UD). The real
+    /// return is the one firing with SP exactly where the RETF leaves it, just above the pushed
+    /// arguments; inside the callee SP is far lower, so the test is unambiguous. The trap spike
+    /// used to restore on the next firing of any kind, and was correct only because no fight
+    /// tried so far came back through here.</para>
+    /// </remarks>
+    private void CallFromWorldFrameOnce(string who, ushort thunkIdaSegment, ushort thunkOffset, Action pushArguments) {
         var entered = false;
-        var returning = false;
         ushort savedSp = 0;
+        ushort? returnSp = null;
         DoOnTopOfInstructionIda(0x2C97, 0x000F, () => {
-            if (returning) {
-                // *** THE TOWN SCENE RUNS ITS OWN MAIN LOOP, AND IT REACHES THIS INSTRUCTION. ***
-                // The trap spike restores SP on the hook's next firing, which is sound only while
-                // nothing between the call and the return comes back through here.
-                // townscene_main_loop does: the first firing after the call was 2.5 seconds in,
-                // deep inside the scene, and restoring SP there tore the stack up — the CPU ended
-                // at 0000:0033 executing a LOCK-prefixed RCL and the emulator took #UD.
-                //
-                // The real return is the ONE firing with the stack back where the far return left
-                // it: savedSp minus the 2-byte argument this caller still owes. Inside the scene
-                // loop SP is far lower, so the test is unambiguous.
-                if (State.SP != (ushort)(savedSp - 2)) {
-                    return;
+            if (returnSp is { } expected) {
+                if (State.SP != expected) {
+                    return; // the callee's own loop, not the return
                 }
                 State.SP = savedSp;
-                returning = false;
-                _loggerService.LogInformation("Town-trigger spike: returned, SP restored to {Sp:X4}", savedSp);
+                returnSp = null;
+                _loggerService.LogInformation("{Who}: returned, SP restored to {Sp:X4}", who, savedSp);
                 return;
             }
             if (entered) {
@@ -1037,38 +950,12 @@ public class BakOverrides : CSharpOverrideHelper {
             }
             entered = true;
             savedSp = State.SP;
-
-            uint structLinear = IdaLinear(IdaDefFileStructs);
-            var nearStruct = (ushort)(structLinear - ((uint)State.DS << 4));
-
-            // A Town ZoneHotspot in the game's own array slot 0. The bbox spans the whole tile so
-            // nothing downstream can decide the party is outside it.
-            UInt16[structLinear + 0x00] = 6;                        // wKind = Town
-            Memory.UInt8[structLinear + 0x02] = 0;                  // bbox.minX
-            Memory.UInt8[structLinear + 0x03] = 39;                 // bbox.maxY
-            Memory.UInt8[structLinear + 0x04] = 39;                 // bbox.maxX
-            Memory.UInt8[structLinear + 0x05] = 0;                  // bbox.minY
-            Memory.UInt32[structLinear + 0x06] = (uint)entryNumber; // dwDef_record_offset
-            Memory.UInt8[structLinear + 0x0A] = 0;                  // bInhibitChapter
-            UInt16[structLinear + 0x0B] = 0;                        // wEvent_flag_pre1
-            UInt16[structLinear + 0x0D] = 0;                        // wEvent_flag_pre2
-            // *** ZERO, DELIBERATELY. *** enter_town writes this key on the way out
-            // (gstate_event_write(evt->wEvent_key_post, 1)), so a forged non-zero value would set a
-            // story flag the player never earned and leave the save quietly wrong.
-            UInt16[structLinear + 0x0F] = 0;                        // wEvent_key_post
-            UInt16[structLinear + 0x11] = 0;                        // wRepeat
-
-            Stack.Push16(nearStruct);  // the only argument
-            Stack.Push16(State.CS);    // far return
+            pushArguments();
+            returnSp = State.SP;
+            Stack.Push16(State.CS);  // far return, to this same instruction
             Stack.Push16(State.IP);
-
-            returning = true;
-            State.CS = RuntimeSegment(0x39A6);   // j_townTrigger_phase2 @0x39A6B
-            State.IP = 0x000B;
-
-            _loggerService.LogInformation(
-                "Town-trigger spike: calling townTrigger_phase2(entry {Entry}) at DS:{Ptr:X4}",
-                entryNumber, nearStruct);
+            State.CS = RuntimeSegment(thunkIdaSegment);
+            State.IP = thunkOffset;
         });
     }
 
