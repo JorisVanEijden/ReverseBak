@@ -1085,11 +1085,11 @@ public class BakOverrides : CSharpOverrideHelper {
             }
         }
         if (_menuForced) {
-            // Hand the menu back to the player: re-running the original is not possible from here,
-            // so answer 6 ("show the menu again"), the value _main itself starts with.
-            State.AX = 6;
-
-            return FarRet();
+            // Run the real menu: the call has already landed on the entry, so an action that does
+            // nothing leaves CS:IP there and the original code runs. Answering 6 here also answered
+            // the world loop's Options key (WORLDLP.C:348 calls this menu too), and 6 made the game
+            // quit (TASK-1209).
+            return () => { };
         }
         _menuForced = true;
         _loggerService.LogInformation("Chapter spike: answering showMainMenu with newGame(2)");
